@@ -332,6 +332,8 @@ class MlClassifier(BaseClassifier):
 # ============================================================
 
 
+
+
     def create_tfidf(self):
         """Создание и сохранение словаря TF-IDF"""
         self.vectorizer = TfidfVectorizer(
