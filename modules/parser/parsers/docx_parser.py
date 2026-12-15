@@ -4,7 +4,7 @@ from typing import List
 
 
 
-from modules.document import BlockParsedType, BlockClassifiedType, DocumentBlock
+from utils.Document import BlockParsedType, DocumentBlock
 
 class DocxParser:
     def parse(self, file_path: str) -> List[DocumentBlock]:

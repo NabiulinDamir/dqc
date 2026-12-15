@@ -4,9 +4,7 @@ import os
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
 
-from ...document import (
-    BlockParsedType,
-    BlockClassifiedType,
+from utils.Document import (
     DocumentBlock,
     ParsedBlockData,
     TextTypography,
@@ -17,6 +15,7 @@ from ...document import (
     ImageBlockData,
     TableCell,
     TableBlockData,
+    BlockParsedType
 )
 
 class PdfParser:
@@ -136,19 +135,16 @@ class PdfParser:
                 for block_idx, block in enumerate(line):
 
                     block.id = tmp_block_id
-                    block.normalized_data.prev_block_parsed_type = list(BlockParsedType).index(BlockParsedType(tmp_prev_block_parsed_type)) if tmp_prev_block_parsed_type else 0
-                    
-                    if tmp_prev_block: 
-                        tmp_prev_block.normalized_data.next_block_parsed_type = list(BlockParsedType).index(BlockParsedType(block.parsed_type))
 
-                    block.normalized_data.position_in_page = round((line_idx) / (lines_count - 1), 2)
+                    # block.normalized_data.position_in_page = round((line_idx) / (lines_count - 1), 2)
 
-                    block.parsed_data.geometry.margin_top = round(block.parsed_data.geometry.top - tmp_prev_line_bottom, 0)
+                    # block.parsed_data.geometry.margin_top = round(block.parsed_data.geometry.top - tmp_prev_line_bottom, 0)
                     # block.parsed_data.geometry.margin_bottom = round((tmp_next_line_top or block.parsed_data.page_parameters.height) - block.parsed_data.geometry.bottom, 0)
-                    block.parsed_data.geometry.margin_left = round(block.parsed_data.geometry.left - (line[block_idx - 1].parsed_data.geometry.right if block_idx > 0 else 0), 0)
+                    # block.parsed_data.geometry.margin_left = round(block.parsed_data.geometry.left - (line[block_idx - 1].parsed_data.geometry.right if block_idx > 0 else 0), 0)
+                    # block.parsed_data.geometry.margin_right = round(block.parsed_data.geometry.right - (line[block_idx + 1].parsed_data.geometry.left if block_idx < block_count - 1 else 0), 0)
 
                     if(block.parsed_type == BlockParsedType.TEXT):
-                        block.normalized_data.position_in_line = round(block_idx / (block_count - 1), 2) if block_count > 1 else 0.0
+                        # block.normalized_data.position_in_line = round(block_idx / (block_count - 1), 2) if block_count > 1 else 0.0
                         block.normalized_data.relative_font_size    = round(block.parsed_data.data.typography.font_size / median_font_size, 2)
                         
                         
@@ -215,6 +211,7 @@ class PdfParser:
                     )
 
                     structure_block = DocumentBlock(
+                        id=None,                            # Устанавливается позже на сортировке
                         parsed_type=BlockParsedType.TEXT,
                         parsed_data=ParsedBlockData(
                             data=TextBlockData(
@@ -225,7 +222,7 @@ class PdfParser:
                                 left   = p_left,
                                 right  = p_right,
                                 top    = p_top,
-                                bottom = p_bottom 
+                                bottom = p_bottom,
                             ),
                             page_parameters=page_params,
                         ),
@@ -237,7 +234,9 @@ class PdfParser:
                             relative_space_left = round(p_left / page_params.width, 2),
                             relative_space_rigth= round(p_right / page_params.width, 2),
                             relative_space_top = round(p_top / page_params.height, 2),
-                            relative_height=round((p_bottom - p_top) / page_params.height, 3)
+                            relative_height=round((p_bottom - p_top) / page_params.height, 3),
+                            relative_width=round((p_right - p_left) / page_params.width, 3),
+                            relative_font_size= None,  # Устанавливается позже на сортировке
                         ),
                     )
                     page_blocks.append(structure_block)

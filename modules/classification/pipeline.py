@@ -2,10 +2,10 @@ from typing import Any, Dict, List
 
 
 from .rule_based import RuleBasedClassifier
-from .ml_classifer import MlClassifier
+from .ml_classifer_2 import MlClassifier
 from .marker import MarkerClassifier
 
-from modules.document import Document, DocumentBlock, BlockParsedType, BlockClassifiedType
+from utils.Document import DocumentBlock
 
 def get_classifier(method: str):
     match(method):

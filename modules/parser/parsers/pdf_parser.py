@@ -2,7 +2,7 @@
 import json
 import os
 
-from ...document import BlockParsed, BlockClassified, DocumentBlock, BlockData, BlockTypography, BlockGeometry, PageParameters
+from utils.Document import BlockParsed, BlockClassified, DocumentBlock, BlockData, BlockTypography, BlockGeometry, PageParameters
 
 class PdfParser:
 

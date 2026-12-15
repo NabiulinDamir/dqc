@@ -19,13 +19,12 @@ import os
 import json
 
 
-from ..document import (
+from utils.Document import (
     DocumentBlock,
     TextBlockData,
-    BlockParsedType,
-    BlockClassifiedType,
     NormalizeTextBlockData
 )
+from utils.BlockClassificationResult import BlockClassifiedType
 
 # Инициализация инструментов
 morph = pymorphy3.MorphAnalyzer()
@@ -60,7 +59,7 @@ class MlClassifier(BaseClassifier):
         predictions = self.predict_bilstm(X)
 
         for block, predicted_idx in zip(blocks, predictions):
-            block.classified_type = list(BlockClassifiedType)[predicted_idx]
+            block.classification_result.type = list(BlockClassifiedType)[predicted_idx]
 
         return blocks
 
@@ -102,7 +101,7 @@ class MlClassifier(BaseClassifier):
         all_train_texts = []
         for doc in docs_blocks:
             for block in doc:
-                if (block.classified_type is not None and 
+                if (block.classification_result.type is not None and 
                     block.parsed_type == BlockParsedType.TEXT and 
                     block.normalized_data is not None):
                     all_train_texts.append(extracted_block_text(block))
@@ -121,7 +120,7 @@ class MlClassifier(BaseClassifier):
         for doc in docs_blocks:
             sample_doc = [
                 b for b in doc 
-                if b.classified_type is not None 
+                if b.classification_result.type is not None 
                 and b.parsed_type == BlockParsedType.TEXT
                 and b.normalized_data is not None
             ]
@@ -160,7 +159,7 @@ class MlClassifier(BaseClassifier):
         self.load_tfidf()
 
         # Получаем размерности на основе первого валидного документа
-        sample_doc = [b for b in docs_blocks[0] if b.classified_type is not None]
+        sample_doc = [b for b in docs_blocks[0] if b.classification_result.type is not None]
         if not sample_doc:
             print("ОШИБКА: Первый документ не содержит размеченных данных для определения размерности")
             return
@@ -177,7 +176,7 @@ class MlClassifier(BaseClassifier):
         for doc in docs_blocks:
             valid_blocks = [
                 b for b in doc 
-                if b.classified_type is not None 
+                if b.classification_result.type is not None 
                 and b.parsed_type == BlockParsedType.TEXT
                 and b.normalized_data is not None
             ]
@@ -185,7 +184,7 @@ class MlClassifier(BaseClassifier):
                 continue
 
             X_doc = self.get_matrix(valid_blocks)
-            Y_doc = [BlockClassifiedType.index(block.classified_type) for block in valid_blocks]
+            Y_doc = [BlockClassifiedType.index(block.classification_result.type) for block in valid_blocks]
 
             # Предсказание для одной последовательности (одного документа)
             doc_predictions = self.predict_bilstm(X_doc)
@@ -240,7 +239,7 @@ class MlClassifier(BaseClassifier):
                 # Строгая фильтрация, аналогично classify/test
                 valid_blocks = [
                     b for b in doc 
-                    if b.classified_type is not None 
+                    if b.classification_result.type is not None 
                     and b.parsed_type == BlockParsedType.TEXT
                     and b.normalized_data is not None
                 ]
@@ -250,7 +249,7 @@ class MlClassifier(BaseClassifier):
                 X_tensor = self.get_matrix(valid_blocks).to(self.device)
                 
                 # Исправлено: используем list(BlockClassifiedType).index() вместо .index() у типа
-                Y_doc = [BlockClassifiedType.index(b.classified_type) for b in valid_blocks]
+                Y_doc = [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks]
                 Y_tensor = torch.tensor(Y_doc, dtype=torch.long).unsqueeze(0).to(self.device)
 
                 optimizer.zero_grad()

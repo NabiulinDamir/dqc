@@ -1,10 +1,20 @@
 import time
 from typing import Any, Dict, List, Optional
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.utils.class_weight import compute_class_weight
+import os
+import json
+import torch
+import torch.nn as nn
+import numpy as np
 
-from ..document import (
+from utils.Document import (
     DocumentBlock,
-    Document
+    Document,
+    BlockParsedType,
+    BlockClassificationResult
 )
+from utils.BlockClassificationResult import BlockClassifiedType
 
 # ============================================================
 # region MlClassifier
@@ -13,33 +23,209 @@ from ..document import (
 class MlClassifier():
 
     def __init__(self):
-        super().__init__(name="ml")
         self.model = None
         self.encoder = None
         self.path_classifer = None
-
-
+        self.path_classifer = "modules/classification/model/bilstm_model.pth"
+        
+        # Устройство (GPU/CPU), которое мы передадим в BiLSTM
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    
 
 
 
     def train(self, docs: List[Document]) -> None:
-        return None
+        # 1. Собираем все валидные блоки для определения размерности
+        sample_block = None
+        for doc in docs:
+            for block in doc.blocks:
+                if block.classification_result.type is not None and block.normalized_data is not None:
+                    sample_block = block
+                    break
+            if sample_block:
+                break
+                
+        if not sample_block:
+            print("ОШИБКА: Нет размеченных данных для обучения")
+            return
 
-    def classify_blocks(self, blocks: List[DocumentBlock]) -> List[DocumentBlock]:
-        return None
+        num_scalar_features = len(sample_block.normalized_data.to_vector())
+        num_classes = len(BlockClassifiedType)
+
+        # 2. Создаем энкодер и модель
+        self.encoder = CharCNNEncoder().to(self.device)
+        self.model = BiLSTM(
+            num_classes=num_classes, 
+            scalars_dim=num_scalar_features
+        ).to(self.device)
+
+        print(f"Инициализация: Скаляров: {num_scalar_features}, Классов: {num_classes}")
+
+        # 3. Подготавливаем данные
+        docs_data = []
+        docs_labels = []
+        
+        for doc in docs:
+            valid_blocks = [
+                b for b in doc.blocks 
+                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT
+            ]
+            if not valid_blocks:
+                continue
+
+            # Получаем тензоры [1, S, C], [1, S, C], [1, S, K]
+            char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
+            
+            # Метки [S]
+            labels = torch.tensor(
+                [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks], 
+                dtype=torch.long
+            )
+            
+            docs_data.append((char_ids, char_mask, scalars))
+            docs_labels.append(labels)
+
+        if not docs_data:
+            print("ОШИБКА: После фильтрации не осталось данных")
+            return
+
+        # Автоматическое распределение весов
+        all_labels = []
+        for doc in docs:
+            for b in doc.blocks:
+                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT:
+                    all_labels.append(BlockClassifiedType.index(b.classification_result.type))
+
+        # 2. Считаем веса автоматически
+        # 'balanced' означает: n_samples / (n_classes * np.bincount(y))
+        unique_classes = np.unique(all_labels)
+        computed_weights = compute_class_weight(
+            class_weight='balanced', 
+            classes=unique_classes, 
+            y=all_labels
+        )
+
+        # 3. Создаем тензор под все 14 классов (вдруг какого-то не было в выборке)
+        weights_tensor = torch.ones(len(BlockClassifiedType), dtype=torch.float32)
+        for cls_idx, weight in zip(unique_classes, computed_weights):
+            weights_tensor[cls_idx] = weight
+
+        print("\n=== ВЕСА КЛАССОВ ===")
+        for cls in BlockClassifiedType:
+            idx = BlockClassifiedType.index(cls)
+            weight = weights_tensor[idx].item() # .item() достает обычное число из тензора
+            print(f"{cls.name:20} : {weight:.4f}")
+        print("====================\n")
+
+        # 4. Передаем в модель
+        self.model.fit(docs_data, docs_labels, epochs=50, lr=0.001, class_weights=weights_tensor)
+
+        # 5. Сохранение
+        self._save_model()
+
+
+
+    def classify(self, blocks: List[DocumentBlock]) -> List[DocumentBlock]:
+        if self.model is None:
+            self._load_model()
+
+        # Отбираем только текстовые блоки для классификации
+        valid_blocks = [b for b in blocks if b.parsed_type == BlockParsedType.TEXT]
+        if not valid_blocks:
+            return blocks
+
+        # Подготовка тензоров
+        char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
+
+        # Предсказание (возвращает массив numpy [S])
+        predictions = self.model.predict(char_ids, char_mask, scalars)
+
+        # Записываем результаты обратно
+        for block, pred_idx in zip(valid_blocks, predictions):
+            block.classification_result = BlockClassificationResult(
+                type=BlockClassifiedType.from_index(int(pred_idx)),
+                confidence=1.0,
+                is_start=0
+            )
+
+
+        return blocks
         
 
     def test(self, docs: List[Document]) -> None:
-        return None
+        if self.model is None:
+            self._load_model()
+
+        all_true = []
+        all_pred = []
+        start_time = time.time()
+
+        for doc in docs:
+            valid_blocks = [
+                b for b in doc.blocks 
+                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT
+            ]
+            if not valid_blocks:
+                continue
+
+            char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
+            preds = self.model.predict(char_ids, char_mask, scalars)
+            
+            trues = [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks]
+
+            all_true.extend(trues)
+            all_pred.extend(preds)
+
+        if not all_true:
+            print("ОШИБКА: Нет данных для теста")
+            return
+
+        acc = accuracy_score(all_true, all_pred)
         
+        print(f"\n{'=' * 40}")
+        print(f"Документов: {len(docs)} | Блоков: {len(all_true)}")
+        print(f"Accuracy: {acc:.2%} | Время: {time.time() - start_time:.2f} с")
+        print(f"{'=' * 40}")
+        print(classification_report(
+            all_true, all_pred,
+            labels=list(range(len(BlockClassifiedType))),
+            target_names=[t.name for t in BlockClassifiedType],
+            zero_division=0
+        ))
+
+
+    def _prepare_tensors(self, blocks: List[DocumentBlock]):
+        """Превращает список блоков в 3 тензора с batch-размерностью [1, S, ...]"""
+        # 1. Тексты -> Char-IDs и маска
+        texts = [self._extracted_block_text(b) for b in blocks]
+        char_ids, char_mask = self.encoder.encode_batch(texts, device=self.device)
+        
+        # 2. Скаляры -> нормировка
+        scalars = np.array([b.normalized_data.to_vector() for b in blocks], dtype=np.float32)
+        mean = scalars.mean(axis=0, keepdims=True)
+        std = scalars.std(axis=0, keepdims=True) + 1e-8
+        scalars_tensor = torch.tensor((scalars - mean) / std, dtype=torch.float32, device=self.device)
+        
+        # 3. Добавляем batch-измерение (unsqueeze)
+        return (
+            char_ids.unsqueeze(0),
+            char_mask.unsqueeze(0),
+            scalars_tensor.unsqueeze(0)
+        )
+
+    def _save_model(self):
+        self.model.save(self.path_classifer)
+
+    def _load_model(self):
+            self.model = BiLSTM.load(path=self.path_classifer, device=self.device)
+            self.encoder = self.model.char_encoder
+
+    def _extracted_block_text(self, block: DocumentBlock) -> str:
+        return block.parsed_data.data.text or ""
 # ============================================================
 # region BiLSTM
 # ============================================================
-import os
-import json
-import torch
-import torch.nn as nn
-import numpy as np
+
 
 class BiLSTM(nn.Module):
     def __init__(
@@ -47,18 +233,187 @@ class BiLSTM(nn.Module):
         num_classes: int,
         scalars_dim: int,
         hidden_dim: int = 64,
-        char_out_dim: int = 128,
-        char_emb_dim: int = 32,
-        max_chars: int = 80,
         dropout: float = 0.3,
     ):
         super().__init__()
+        self.hidden_dim = hidden_dim
+        self.dropout_p = dropout
+        self.num_classes = num_classes
+        self.scalars_dim = scalars_dim
+
+        self.char_encoder = CharCNNEncoder()
+        input_dim = self.char_encoder.out_dim + scalars_dim
+
+        self.proj = nn.Linear(input_dim, hidden_dim)
+        self.lstm = nn.LSTM(hidden_dim, hidden_dim, batch_first=True, bidirectional=True)
+        self.fc = nn.Linear(hidden_dim * 2, num_classes)
+        self.dropout = nn.Dropout(dropout)
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.to(self.device)
+
+    def forward(
+        self,
+        char_ids: torch.Tensor,      # [B, S, C]
+        char_mask: torch.Tensor,     # [B, S, C]
+        scalars: torch.Tensor,       # [B, S, K]
+    ) -> torch.Tensor:
+        B, S, C = char_ids.shape
+
+        # 1. Разворачиваем [B, S, C] -> [B*S, C], чтобы прогнать char_encoder
+        flat_ids = char_ids.view(B * S, C)
+        flat_mask = char_mask.view(B * S, C)
+
+        # 2. Char-CNN: [B*S, C] -> [B*S, char_out_dim]
+        text_vecs = self.char_encoder(flat_ids, flat_mask)
+
+        # 3. Сворачиваем обратно: [B*S, char_out_dim] -> [B, S, char_out_dim]
+        text_vecs = text_vecs.view(B, S, -1)
+
+        # 4. Склеиваем с скалярами: [B, S, char_out_dim + K]
+        x = torch.cat([text_vecs, scalars], dim=-1)
+
+        # 5. BiLSTM по блокам
+        x = torch.relu(self.proj(x))       # [B, S, hidden_dim]
+        x = self.dropout(x)
+        out, _ = self.lstm(x)              # [B, S, hidden_dim*2]
+        out = self.dropout(out)
+        return self.fc(out)                # [B, S, num_classes]
+
+    def fit(
+        self,
+        documents: list,          # List[(char_ids, char_mask, scalars)] — по тензору-кортежу на документ
+        labels: list,             # List[torch.Tensor] — по [S] на документ
+        epochs: int = 30,
+        lr: float = 1e-3,
+        log_every: int = 5,
+        class_weights = None
+    ):
+        self.train()                                  # включает dropout
+        optimizer = torch.optim.AdamW(self.parameters(), lr=lr)
+        criterion = nn.CrossEntropyLoss(weight=class_weights)
+        
+        history = []
+
+        for epoch in range(1, epochs + 1):
+            epoch_loss = 0.0
+            n_docs = 0
+
+            for (char_ids, char_mask, scalars), y in zip(documents, labels):
+                # переносим на устройство
+                char_ids = char_ids.to(self.device)
+                char_mask = char_mask.to(self.device)
+                scalars  = scalars.to(self.device)
+                y        = y.to(self.device)
+
+                # прямой проход
+                optimizer.zero_grad()
+                logits = self(char_ids, char_mask, scalars)         # [1, S, C]
+                loss = criterion(
+                    logits.view(-1, self.num_classes),              # [S, C]
+                    y.view(-1),                                     # [S]
+                )
+
+                # обратный проход
+                loss.backward()
+                optimizer.step()
+
+                epoch_loss += loss.item()
+                n_docs += 1
+
+            avg = epoch_loss / max(n_docs, 1)
+            history.append(avg)
+            if epoch == 1 or epoch % log_every == 0:
+                print(f"[BiLSTM] epoch {epoch:>3}/{epochs} | loss={avg:.4f}")
+
+        self.eval()                                   # выключает dropout
+        return history
+
+    @torch.no_grad()
+    def predict(self, char_ids, char_mask, scalars, return_proba=False):
+        self.eval()  # выключаем dropout
+        
+        # Переносим на устройство
+        char_ids = char_ids.to(self.device)
+        char_mask = char_mask.to(self.device)
+        scalars = scalars.to(self.device)
+
+        # Прямой проход
+        logits = self(char_ids, char_mask, scalars)  # [1, S, num_classes]
+        
+        # Убираем batch-измерение (оно равно 1)
+        logits = logits.squeeze(0)  # [S, num_classes]
+
+        if return_proba:
+            # Возвращаем вероятности (сумма по классам = 1.0)
+            return torch.softmax(logits, dim=1).cpu().numpy()
+        
+        # Возвращаем индексы классов с максимальной вероятностью
+        return torch.argmax(logits, dim=1).cpu().numpy()
+
+    def save(self, path: str):
+        """Сохраняет веса модели и конфигурацию в один файл."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        
+        # 1. Сохраняем веса (state_dict) самого BiLSTM (включая char_encoder!)
+        torch.save(self.state_dict(), path)
+        
+        # 2. Сохраняем гиперпараметры рядом в JSON
+        config_path = path.replace('.pth', '_config.json')
+        config = {
+            "num_classes": self.num_classes,
+            "scalars_dim": self.scalars_dim,
+            "hidden_dim": self.hidden_dim,
+            "dropout_p": self.dropout_p,
+        }
+        with open(config_path, 'w', encoding='utf-8') as f:
+            json.dump(config, f, indent=4)
+
+    @classmethod
+    def load(cls, path: str, device=None) -> "BiLSTM":
+        """Загружает модель из файла и конфигурации."""
+        config_path = path.replace('.pth', '_config.json')
+        
+        if not os.path.exists(config_path):
+            raise FileNotFoundError(f"Не найден конфиг модели: {config_path}")
+            
+        # 1. Читаем гиперпараметры
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+            
+        # 2. Создаем "пустой" скелет модели с нужными размерами
+        model = cls(
+            num_classes=config["num_classes"],
+            scalars_dim=config["scalars_dim"],
+            hidden_dim=config["hidden_dim"],
+            dropout=config["dropout_p"]
+        )
+        
+        # 3. Переносим на нужное устройство (если передано)
+        if device is not None:
+            model.device = device
+            model.to(device)
+            
+        # 4. Загружаем веса
+        state_dict = torch.load(path, map_location=model.device)
+        model.load_state_dict(state_dict)
+        
+        # 5. Переводим в режим предсказания
+        model.eval()
+        return model
 
 # ============================================================
 # region CharCNNEncoder
 # ============================================================
 
+
 class CharCNNEncoder(nn.Module):
+    """
+    Кодирует текст блока в плотный вектор через Char-CNN.
+
+    Вход:  байтовые id символов [N, C] + маска [N, C]
+    Выход: [N, out_dim]
+    """
 
     def __init__(
         self,
@@ -71,16 +426,66 @@ class CharCNNEncoder(nn.Module):
         super().__init__()
         self.max_chars = max_chars
         self.out_dim = out_dim
+        self.char_emb_dim = char_emb_dim
+        self.kernel_sizes = kernel_sizes
 
-        # Байтовый словарь: 0 = PAD, 1..255 = байты
+        # байтовый словарь: 0 = PAD, 1..255 = байты
         self.char_emb = nn.Embedding(256, char_emb_dim, padding_idx=0)
 
-        # По одной свёртке на каждое ядро
+        # по одной свёртке на каждое ядро
         per_kernel = out_dim // len(kernel_sizes)
         self.convs = nn.ModuleList([
             nn.Conv1d(char_emb_dim, per_kernel, kernel_size=k, padding=k // 2)
             for k in kernel_sizes
         ])
-        # Добиваем размерность, если out_dim не делится нацело
+        # добиваем размерность, если out_dim не делится нацело
         self._pad_dim = out_dim - per_kernel * len(kernel_sizes)
         self.dropout = nn.Dropout(dropout)
+
+    # ---------- кодирование текста в id ----------
+    @staticmethod
+    def encode_text(text: str, max_chars: int = 80):
+        """Возвращает (ids, mask) длиной max_chars."""
+        text = str(text) if text else ""
+        raw = [min(ord(c), 255) for c in text[:max_chars]]
+        ids = raw + [0] * (max_chars - len(raw))
+        mask = [1] * len(raw) + [0] * (max_chars - len(raw))
+        return ids, mask
+
+    def encode_batch(self, texts: list, device=None):
+        """Список строк → (ids [N, C], mask [N, C])."""
+        ids, masks = [], []
+        for t in texts:
+            i, m = self.encode_text(t, self.max_chars)
+            ids.append(i)
+            masks.append(m)
+        ids_t = torch.tensor(ids, dtype=torch.long)
+        mask_t = torch.tensor(masks, dtype=torch.bool)
+        if device is not None:
+            ids_t, mask_t = ids_t.to(device), mask_t.to(device)
+        return ids_t, mask_t
+
+    # ---------- forward ----------
+    def forward(self, char_ids: torch.Tensor, char_mask: torch.Tensor = None):
+        """
+        char_ids:  [N, C]
+        char_mask: [N, C] (True = реальный символ)
+        return:    [N, out_dim]
+        """
+        x = self.char_emb(char_ids)                  # [N, C, E]
+        x = x.transpose(1, 2)                        # [N, E, C]
+
+        outs = []
+        for conv in self.convs:
+            h = torch.relu(conv(x))                  # [N, K, C]
+            if char_mask is not None:
+                m = char_mask.unsqueeze(1)           # [N, 1, C]
+                h = h.masked_fill(~m, -1e9)          # padding → -inf перед max
+            h = h.max(dim=2).values                  # [N, K]
+            outs.append(h)
+
+        vec = torch.cat(outs, dim=-1)                # [N, K_total]
+        if self._pad_dim > 0:
+            pad = torch.zeros(vec.size(0), self._pad_dim, device=vec.device)
+            vec = torch.cat([vec, pad], dim=-1)      # [N, out_dim]
+        return self.dropout(vec)

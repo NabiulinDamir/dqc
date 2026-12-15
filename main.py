@@ -4,13 +4,14 @@ import sys
 import time
 from pathlib import Path
 from typing import List
-
-
+import torch
+import numpy as np
+import random
 import webbrowser
 import os
 
-from modules.document import DocumentBlock, Document
-from modules.utils import CustomEncoder
+from utils.Document import DocumentBlock, Document
+from utils.utils import CustomEncoder
 
 # Настройка путей проекта
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -32,21 +33,10 @@ def main():
         default=str(PROJECT_ROOT / "data/input" / "дипломпдф.pdf"),
         help="Путь к документу",
     )
-
     parser.add_argument(
-        "--parser_output",
-        default=str(PROJECT_ROOT / "data/output" / "parser_result.json"),
-        help="Путь для сохранения результата парсера",
-    )
-    parser.add_argument(
-        "--classification_output",
-        default=str(PROJECT_ROOT / "data/output" / "classification_result.json"),
-        help="Путь для сохранения результата классификации",
-    )
-    parser.add_argument(
-        "--marked_output",
-        default=str(PROJECT_ROOT / "data/output" / "marked_result.pdf"),
-        help="Путь для сохранения результата разметки",
+        "--output-dir",
+        default=str(PROJECT_ROOT / "data/output"),
+        help="Путь для сохранения результатов",
     )
     parser.add_argument(
         '--train',
@@ -74,7 +64,7 @@ def main():
         help='Маркирует документы data/input из classify_result.json'
     )
 
-
+    set_seed(42)
     args = parser.parse_args()
     start_time = time.time()
 
@@ -87,15 +77,18 @@ def main():
     all_documents: List[Document] = get_docs_from_folder("data/input")
 
     if args.parse:
-        parse_all_documents(all_documents, args.parser_output)
+        file_path = args.output_dir + "/parser_result.json"
+        parse_all_documents(all_documents, file_path)
 
     if args.classify:
-        classify_all_documents(all_documents, args.classification_output)
+        file_path = args.output_dir + "/classify_result.json"
+        classify_all_documents(all_documents, file_path)
 
     if args.mark:
-        mark_all_documents(all_documents, args.marked_output)
-        webbrowser.open(f"file:///{os.path.abspath(args.marked_output)}")
+        file_path = args.output_dir
+        mark_all_documents(all_documents, file_path, open_after=True)
         
+
     print(f"[TIMING] Общее время выполнения: {time.time() - start_time:.2f} с")
 
 
@@ -113,16 +106,18 @@ def classify_all_documents(all_documents: List[DocumentBlock], save_path: str):
     start_time = time.time()
     print("[INFO] Начало классификации")
     for document in all_documents:
-        document.classify(get_classifier("ml"))
+        document.classify(get_classifier("marker"))
     save_json(Path(save_path), all_documents)
     print(f"[TIMING] Классификация завершена за {time.time() - start_time:.2f} с")
 
 
-def mark_all_documents(all_documents: List[DocumentBlock], save_path: str):
+def mark_all_documents(all_documents: List[DocumentBlock], save_path: str, open_after: bool = False):
     start_time = time.time()
     print("[INFO] Начало маркировки")
-    for document in all_documents:
-        document.markup(marker= get_marker(), output_path= save_path)
+    for index, document in enumerate(all_documents):
+        file_path = save_path + f"/marked_result_{index}.pdf"
+        document.markup(marker= get_marker(), output_path= file_path)
+        if open_after: webbrowser.open(f"file:///{os.path.abspath(file_path)}")
     print(f"[TIMING] Маркировка завершена за {time.time() - start_time:.2f} с")
 
 
@@ -139,9 +134,8 @@ def train_ml_classifer(folder: str):
         document.parse(get_parser(document.path))
         document.classify(marker_classifer)
 
-    docs_blocks: List[List[DocumentBlock]] = [document.blocks for document in all_documents]
-    save_json(Path("data/output/train_blocks_classiffy.json"), docs_blocks)
-    ml_classifer.train(docs_blocks)
+    save_json(Path("data/output/train_blocks_classiffy.json"), all_documents)
+    ml_classifer.train(all_documents)
 
     print(f"[TIMING] Обучение завершено за {time.time() - start_time:.2f} с")
 
@@ -155,8 +149,7 @@ def test_ml_classifer(folder: str):
         document.parse(get_parser(document.path))
         document.classify(marker_classifer)
     
-    docs_blocks: List[List[DocumentBlock]] = [document.blocks for document in all_documents]
-    ml_classifer.test(docs_blocks)
+    ml_classifer.test(all_documents)
 
     print(f"[TIMING] Тестирование завершено за {time.time() - start_time:.2f} с")
     
@@ -180,6 +173,29 @@ def save_json(path: str | Path, data):
     with target_path.open("w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=4, cls=CustomEncoder)
 
+
+def set_seed(seed=42):
+    """Фиксирует все сиды для воспроизводимости результатов."""
+    # 1. Стандартные модули Python
+    random.seed(seed)
+    
+    # 2. NumPy (используется в парсере и ML)
+    np.random.seed(seed)
+    
+    # 3. PyTorch
+    torch.manual_seed(seed)
+    
+    # 4. PyTorch для GPU (если есть видеокарта)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        
+    # 5. Отключаем недетерминированные алгоритмы cuDNN (может немного замедлить, но даст точное повторение)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    
+    # 6. Переменная окружения для полной детерминированности
+    os.environ['PYTHONHASHSEED'] = str(seed)
 
 if __name__ == "__main__":
     main()

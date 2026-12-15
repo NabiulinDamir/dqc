@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
 from typing import Dict, List
 import pymupdf
-from..document import (
-    BlockClassifiedType,
+from utils.Document import (
     DocumentBlock,
     Document
 )
+from utils.BlockClassificationResult import BlockClassifiedType
 
 @dataclass
 class ColorMarker:
@@ -16,7 +16,7 @@ class ColorMarker:
 
             page = doc[block.parsed_data.page_parameters.number - 1]
             geometry = block.parsed_data.geometry
-            label = block.classified_type.name if block.classified_type else "none"
+            label = block.classification_result.type.value if block.classification_result and block.classification_result.type else "none"
                 
             
             rect = pymupdf.Rect(
@@ -26,11 +26,23 @@ class ColorMarker:
                 geometry.bottom,
             )
 
-            page.draw_rect(rect, color=get_color_by_label(block.classified_type), width=1.5)
+            is_start = block.classification_result and block.classification_result.is_start
+
+            rectangle_color = get_color_by_label(label)
+            
+            page.draw_rect(rect, color=rectangle_color, width=1.5)
+
+            if is_start:
+                page.draw_line(
+                    p1=(geometry.left, geometry.bottom + 1.5),
+                    p2=(geometry.right, geometry.bottom + 1.5),
+                    color=(1, 0, 0),
+                    width=1.5
+                )
 
             page.insert_text(
                 point=(geometry.right, geometry.top),
-                text=str(label),
+                text=str(label) + ('_start' if is_start else ''),
                 fontsize=10,
                 color=(1, 0, 0),   # RGB от 0 до 1 (красный)
                 fontname="helv"    

@@ -1,14 +1,15 @@
-from typing import List, Callable, Any
-from dataclasses import dataclass
-from typing import Optional, Dict, Literal, Tuple
 import re
 
-from ..document import (
+from typing import List, Callable, Any
+from dataclasses import dataclass
+
+
+from utils.Document import (
     DocumentBlock,
     TextBlockData,
-    BlockParsedType,
-    BlockClassifiedType
+    BlockParsedType
 )
+from utils.BlockClassificationResult import BlockClassifiedType, BlockClassificationResult
 
 
 class MarkerClassifier:
@@ -25,6 +26,31 @@ class MarkerClassifier:
                 # Для таблиц, изображений и других нетекстовых блоков
                 # можно вернуть дефолт или определить цвет по типу блока
                 pass
-            block.classified_type = BlockClassifiedType.get_by_color(color.upper())
+
+            block.classification_result = BlockClassificationResult(
+                type=BlockClassifiedType.get_by_color(color.upper()),
+                confidence=1.0,
+                is_start=1 if self.is_start_of_block(block) else 0
+            )
         
         return blocks
+
+    def is_start_of_block(self, block: DocumentBlock) -> bool:
+        """Определяет, является ли блок началом нового блока."""
+        if(block.parsed_type == BlockParsedType.TEXT):
+            return self.is_numbered_list_marker(block)
+        return False
+
+
+
+    def is_numbered_list_marker(self, block: DocumentBlock) -> bool:
+        """Определяет, является ли блок элементом нумерованного списка."""
+        text = block.parsed_data.data.text.strip()
+        pattern = r"^(\d+|[a-zA-Zа-яА-Я])[\.\)]\s+"
+        
+        return bool(re.match(pattern, text))
+
+
+
+
+
