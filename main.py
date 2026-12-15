@@ -3,12 +3,14 @@ import json
 import sys
 import time
 from pathlib import Path
-import fitz
+from typing import List
+
 
 import webbrowser
 import os
 
-from modules.document import Document, CustomEncoder
+from modules.document import DocumentBlock, Document
+from modules.utils import CustomEncoder
 
 # Настройка путей проекта
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -16,136 +18,168 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from modules.parser.pipeline import get_parser
-from modules.classification.pipeline import classify_blocks, train_ml_classifer, get_classifier
-from modules.markup.pipeline import markup_document
-from modules.markup.converter import blocks_to_markup
+from modules.classification.pipeline import get_classifier
+from modules.markup.pipeline import get_marker
 
-def save_json(path: Path, data):
-    """Вспомогательная функция для сохранения структуры в файл"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=4, cls=CustomEncoder)
 
+
+    
 def main():
     parser = argparse.ArgumentParser(description="Главный запускной файл системы")
     parser.add_argument(
         "file_path",
         nargs="?",
-        default=str(PROJECT_ROOT / "docx" / "дипломпдф(разметка).pdf"),
+        default=str(PROJECT_ROOT / "data/input" / "дипломпдф.pdf"),
         help="Путь к документу",
     )
+
     parser.add_argument(
         "--parser_output",
-        default=str(PROJECT_ROOT / "output" / "parser_result.json"),
+        default=str(PROJECT_ROOT / "data/output" / "parser_result.json"),
         help="Путь для сохранения результата парсера",
     )
     parser.add_argument(
         "--classification_output",
-        default=str(PROJECT_ROOT / "output" / "classification_result.json"),
+        default=str(PROJECT_ROOT / "data/output" / "classification_result.json"),
         help="Путь для сохранения результата классификации",
     )
     parser.add_argument(
         "--marked_output",
-        default=str(PROJECT_ROOT / "output" / "marked_result.pdf"),
+        default=str(PROJECT_ROOT / "data/output" / "marked_result.pdf"),
         help="Путь для сохранения результата разметки",
     )
     parser.add_argument(
-        "--classification",
-        choices=["rule_based", "ml"],
-        default="ml",
-        help="Способ классификации",
+        '--train',
+        action='store_true',
+        help='Запустит обучение модели на всех документах в data/train'
     )
     parser.add_argument(
-        "--parse_result",
-        choices=["new", "parsed"],
-        default="new",
-        help="Результат парсинга: парсить новый или использовать уже существующий",
+        '--test',
+        action='store_true',
+        help='Запустит ntcn модели на всех документах в data/test'
     )
+    parser.add_argument(
+        '--parse',
+        action='store_true',
+        help='Распарсит все документы в parser_result.json из data/input '
+    )
+    parser.add_argument(
+        '--classify',
+        action='store_true',
+        help='Классифицирует ml классификатором данные из classify_result.json'
+    )
+    parser.add_argument(
+        '--mark',
+        action='store_true',
+        help='Маркирует документы data/input из classify_result.json'
+    )
+
+
     args = parser.parse_args()
-
-    input_path = Path(args.file_path)
-    if not input_path.is_absolute():
-        input_path = (PROJECT_ROOT / input_path).resolve()
-
-    if not input_path.exists():
-        raise FileNotFoundError(f"Файл не найден: {input_path}")
-
     start_time = time.time()
-    print("[TIMING] Начало обработки ------------------------------------------------------")
 
-    # Создание нового документа
-    new_document: Document = Document(input_path)
+    if args.train:
+        train_ml_classifer("data/train") 
 
-    # save_pdf_to_json(input_path, args.parser_output)
-    # 1. Извлечение текста и геометрии
-    
-    if(args.parse_result == 'new'):
-        new_document.parse(get_parser(input_path))
-    else:
-        new_document.blocks = json.load(open(args.parser_output, 'r', encoding='utf-8')).get("blocks", [])
+    if args.test:
+        test_ml_classifer("data/test")
 
-    save_json(Path(args.parser_output), new_document)
-    print(f"[TIMING] Парсинг завершен: {time.time() - start_time:.2f} с")
+    all_documents: List[Document] = get_docs_from_folder("data/input")
 
-    # 2. Обучение классификатора (если выбран метод ml)
-    # train_ml_classifer(new_document.blocks)
-    # print(f"[TIMING] Обучение завершено: {time.time() - start_time:.2f} с")
+    if args.parse:
+        parse_all_documents(all_documents, args.parser_output)
 
-    # 3. Классификация извлеченных блоков (добавление типов)
-    # classified_blocks = classify_blocks(new_document.blocks, method=args.classification)
-    new_document.classify(get_classifier(args.classification))
-    print(f"[TIMING] Классификация завершена: {time.time() - start_time:.2f} с")
-    save_json(Path(args.classification_output), new_document.blocks)
+    if args.classify:
+        classify_all_documents(all_documents, args.classification_output)
 
-    markup_document(input_path, args.marked_output, blocks_to_markup(new_document.blocks))
-    print(f"[TIMING] Маркировка завершена: {time.time() - start_time:.2f} с")
-
-    print(f"[INFO] Результат успешно сохранен в: {args.classification_output}")
-
-    webbrowser.open(f"file://{args.marked_output}")
-
+    if args.mark:
+        mark_all_documents(all_documents, args.marked_output)
+        webbrowser.open(f"file:///{os.path.abspath(args.marked_output)}")
+        
     print(f"[TIMING] Общее время выполнения: {time.time() - start_time:.2f} с")
-    print(
-        "[POINT] Конец обработки ------------------------------------------------------"
-    )
 
+
+
+def parse_all_documents(all_documents: List[DocumentBlock], save_path: str):
+    start_time = time.time()
+    print("[INFO] Начало парсинга")
+    for document in all_documents:
+        document.parse(get_parser(document.path))
+    save_json(Path(save_path), all_documents)
+    print(f"[TIMING] Парсинг завершен за {time.time() - start_time:.2f} с")
+
+
+def classify_all_documents(all_documents: List[DocumentBlock], save_path: str):
+    start_time = time.time()
+    print("[INFO] Начало классификации")
+    for document in all_documents:
+        document.classify(get_classifier("ml"))
+    save_json(Path(save_path), all_documents)
+    print(f"[TIMING] Классификация завершена за {time.time() - start_time:.2f} с")
+
+
+def mark_all_documents(all_documents: List[DocumentBlock], save_path: str):
+    start_time = time.time()
+    print("[INFO] Начало маркировки")
+    for document in all_documents:
+        document.markup(marker= get_marker(), output_path= save_path)
+    print(f"[TIMING] Маркировка завершена за {time.time() - start_time:.2f} с")
+
+
+
+def train_ml_classifer(folder: str):
+    start_time = time.time()
+    print("[INFO] Начало обучения")
+    start_time = time.time()
+    all_documents = get_docs_from_folder(folder + "/marked")
+    marker_classifer = get_classifier("marker")
+    ml_classifer = get_classifier("ml")
+
+    for document in all_documents:
+        document.parse(get_parser(document.path))
+        document.classify(marker_classifer)
+
+    docs_blocks: List[List[DocumentBlock]] = [document.blocks for document in all_documents]
+    save_json(Path("data/output/train_blocks_classiffy.json"), docs_blocks)
+    ml_classifer.train(docs_blocks)
+
+    print(f"[TIMING] Обучение завершено за {time.time() - start_time:.2f} с")
+
+def test_ml_classifer(folder: str):
+    start_time = time.time()
+    print("[INFO] Начало тестирования")
+    all_documents = get_docs_from_folder(folder)
+    marker_classifer = get_classifier("marker")
+    ml_classifer = get_classifier("ml")
+    for document in all_documents:
+        document.parse(get_parser(document.path))
+        document.classify(marker_classifer)
     
-def save_pdf_to_json(pdf_path, output_path):
-    doc = fitz.open(pdf_path)
+    docs_blocks: List[List[DocumentBlock]] = [document.blocks for document in all_documents]
+    ml_classifer.test(docs_blocks)
 
-    # Создаем обычный словарь для хранения данных
-    pdf_data = {"metadata": doc.metadata, "page_count": doc.page_count, "pages": []}
+    print(f"[TIMING] Тестирование завершено за {time.time() - start_time:.2f} с")
+    
 
-    # Проходим по каждой странице
-    for page in doc:
-        page_data = {
-            "number": page.number,
-            "width": page.rect.width,
-            "height": page.rect.height,
-            # "dict" возвращает блоки с текстом, шрифтами и координатами (идеально для твоей задачи)
-            "text_blocks": page.get_text("dict")["blocks"],
-            # Изображения возвращаются кортежами, json их не любит, превращаем в списки
-            "images": [list(img) for img in page.get_images()],
-        }
-        pdf_data["pages"].append(page_data)
-
-    doc.close()  # Обязательно закрываем файл, иначе Windows может его заблокировать
-
-    # Сохраняем обычный словарь в JSON
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(pdf_data, f, ensure_ascii=False, indent=4)
-
-    print(f"Данные успешно сохранены в {output_path}")
+def get_docs_from_folder(path: str) -> List[Document]:
+    result: List[Document] = []
+    folder_marker = Path(path)
+    pdf_files = list(folder_marker.glob("*.pdf"))
+    if(len(pdf_files) < 1): print("[WARN] Дирректория input пустая")
+    for file in pdf_files:
+        new_document = Document(file)
+        result.append(new_document)
+    return result
 
 
-def train_ml_classifer(train_data_path: str):
-    # Загрузить каждый документ
+def save_json(path: str | Path, data):
+    target_path = Path(path)
+    # Создаем папку, если её нет (например, data/output/)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    
+    with target_path.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=4, cls=CustomEncoder)
 
-    # Распарсить каждый документ и сложить блоки
-
-    # Обучить классификатор на списке всех блоков
-
-    return
 
 if __name__ == "__main__":
     main()
