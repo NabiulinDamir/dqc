@@ -4,3 +4,5 @@ __pycache__/
 # Тяжелые файлы
 classification_result.json
 extracted_images
+# Локальные резервные копии модели
+modules/classification/model/_backup_*/

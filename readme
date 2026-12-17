@@ -9,3 +9,6 @@ python main.py
 pip install torchcrf
 
 pip install pydantic
+
+запуск всех протоколов
+python main.py --train --test --parse --classify --mark --blocks

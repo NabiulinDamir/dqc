@@ -1,6 +1,9 @@
+import itertools
 import time
 from typing import Any, Dict, List, Optional
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.metrics import (
+    accuracy_score, classification_report, precision_recall_fscore_support,
+)
 from sklearn.utils.class_weight import compute_class_weight
 import os
 import json
@@ -15,6 +18,18 @@ from utils.Document import (
     BlockClassificationResult
 )
 from utils.BlockClassificationResult import BlockClassifiedType
+from modules.blocks.labels import annotate_starts
+
+# вес слагаемого за флаг «начало блока» в общей функции потерь.
+# Поднят с 0.5 до 1.0: при 0.5 голова «начало» недобирала recall на
+# переходах «список -> абзац» и модель глотала абзацы в пункты списка.
+START_WEIGHT = 1.0
+# порог вероятности, при котором блок считается началом
+START_THRESHOLD = 0.5
+# файл с правилоориентированными метками «начало блока» для обучающего
+# корпуса (формируется скриптом make_start_labels.py). Если он есть —
+# обучение берёт метки оттуда, иначе считает по правилу на лету.
+START_LABELS_PATH = "data/train/start_labels.json"
 
 # ============================================================
 # region MlClassifier
@@ -25,11 +40,35 @@ class MlClassifier():
     def __init__(self):
         self.model = None
         self.encoder = None
-        self.path_classifer = None
         self.path_classifer = "modules/classification/model/bilstm_model.pth"
-        
+        self.path_scalers = self.path_classifer.replace('.pth', '_scalers.json')
+
+        # Статистика скалярных признаков, посчитанная на обучающем корпусе.
+        # На инференсе обязана применяться та же, что и при обучении,
+        # иначе признаки уезжают относительно весов сети.
+        self.scalars_mean = None
+        self.scalars_std = None
+
         # Устройство (GPU/CPU), которое мы передадим в BiLSTM
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _start_labels_for(self, doc: "Document") -> Dict[int, int]:
+        """Метки «начало блока» для документа: {id span-а: 0/1}.
+
+        Приоритет — файл датасета start_labels.json (правилоориентированные
+        метки, проставленные скриптом make_start_labels.py). Если файла нет
+        или документа в нём нет — метки считаются правилом на лету.
+        """
+        if os.path.exists(START_LABELS_PATH):
+            try:
+                with open(START_LABELS_PATH, "r", encoding="utf-8") as handle:
+                    stored = json.load(handle)
+                doc_labels = stored.get(doc.name)
+                if doc_labels:
+                    return {int(key): int(value) for key, value in doc_labels.items()}
+            except (OSError, ValueError, TypeError):
+                pass
+        return annotate_starts(doc.blocks)
     
 
 
@@ -39,12 +78,12 @@ class MlClassifier():
         sample_block = None
         for doc in docs:
             for block in doc.blocks:
-                if block.classification_result.type is not None and block.normalized_data is not None:
+                if self._is_labeled_text(block):
                     sample_block = block
                     break
             if sample_block:
                 break
-                
+
         if not sample_block:
             print("ОШИБКА: Нет размеченных данных для обучения")
             return
@@ -64,37 +103,48 @@ class MlClassifier():
         # 3. Подготавливаем данные
         docs_data = []
         docs_labels = []
-        
-        for doc in docs:
-            valid_blocks = [
-                b for b in doc.blocks 
-                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT
-            ]
+
+        # Блоки с разметкой собираем один раз: по ним же считается и
+        # глобальная нормировка скалярных признаков (вместо per-document).
+        labeled_docs = [
+            [b for b in doc.blocks if self._is_labeled_text(b)] for doc in docs
+        ]
+        self._fit_scalers([b for blocks in labeled_docs for b in blocks])
+
+        docs_starts = []
+        for doc, valid_blocks in zip(docs, labeled_docs):
             if not valid_blocks:
                 continue
 
             # Получаем тензоры [1, S, C], [1, S, C], [1, S, K]
             char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
-            
+
             # Метки [S]
             labels = torch.tensor(
-                [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks], 
+                [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks],
                 dtype=torch.long
             )
-            
+
+            # Метки «начало блока»: из датасета, иначе по правилу на лету
+            starts_map = self._start_labels_for(doc)
+            start_labels = torch.tensor(
+                [float(starts_map.get(b.id, 0)) for b in valid_blocks],
+                dtype=torch.float32
+            )
+
             docs_data.append((char_ids, char_mask, scalars))
             docs_labels.append(labels)
+            docs_starts.append(start_labels)
 
         if not docs_data:
             print("ОШИБКА: После фильтрации не осталось данных")
             return
 
         # Автоматическое распределение весов
-        all_labels = []
-        for doc in docs:
-            for b in doc.blocks:
-                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT:
-                    all_labels.append(BlockClassifiedType.index(b.classification_result.type))
+        all_labels = [
+            BlockClassifiedType.index(b.classification_result.type)
+            for blocks in labeled_docs for b in blocks
+        ]
 
         # 2. Считаем веса автоматически
         # 'balanced' означает: n_samples / (n_classes * np.bincount(y))
@@ -118,7 +168,8 @@ class MlClassifier():
         print("====================\n")
 
         # 4. Передаем в модель
-        self.model.fit(docs_data, docs_labels, epochs=50, lr=0.001, class_weights=weights_tensor)
+        self.model.fit(docs_data, docs_labels, start_labels=docs_starts,
+                       epochs=100, lr=0.001, class_weights=weights_tensor)
 
         # 5. Сохранение
         self._save_model()
@@ -137,15 +188,18 @@ class MlClassifier():
         # Подготовка тензоров
         char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
 
-        # Предсказание (возвращает массив numpy [S])
-        predictions = self.model.predict(char_ids, char_mask, scalars)
+        # Предсказание: вероятности класса и флаг «начало блока»
+        probabilities, start_probabilities = self.model.predict(
+            char_ids, char_mask, scalars, return_proba=True)
+        predictions = probabilities.argmax(axis=1)
 
         # Записываем результаты обратно
-        for block, pred_idx in zip(valid_blocks, predictions):
+        for block, pred_idx, probs, start_prob in zip(
+                valid_blocks, predictions, probabilities, start_probabilities):
             block.classification_result = BlockClassificationResult(
                 type=BlockClassifiedType.from_index(int(pred_idx)),
-                confidence=1.0,
-                is_start=0
+                confidence=float(probs[int(pred_idx)]),
+                is_start=int(start_prob >= START_THRESHOLD)
             )
 
 
@@ -158,33 +212,53 @@ class MlClassifier():
 
         all_true = []
         all_pred = []
+        start_true = []
+        start_pred = []
         start_time = time.time()
 
         for doc in docs:
-            valid_blocks = [
-                b for b in doc.blocks 
-                if b.classification_result.type is not None and b.parsed_type == BlockParsedType.TEXT
-            ]
+            valid_blocks = [b for b in doc.blocks if self._is_labeled_text(b)]
             if not valid_blocks:
                 continue
 
             char_ids, char_mask, scalars = self._prepare_tensors(valid_blocks)
-            preds = self.model.predict(char_ids, char_mask, scalars)
-            
+            preds, start_preds = self.model.predict(char_ids, char_mask, scalars)
+
             trues = [BlockClassifiedType.index(b.classification_result.type) for b in valid_blocks]
+            starts_map = self._start_labels_for(doc)
+            starts_truth = [int(starts_map.get(b.id, 0)) for b in valid_blocks]
 
             all_true.extend(trues)
             all_pred.extend(preds)
+            start_true.extend(starts_truth)
+            start_pred.extend(start_preds)
 
         if not all_true:
             print("ОШИБКА: Нет данных для теста")
             return
 
         acc = accuracy_score(all_true, all_pred)
-        
+
+        # Флаг «начало блока» сильно несбалансирован: большинство span-ов —
+        # продолжения, а не начала. Поэтому «голая» accuracy бессмысленна:
+        # модель, отвечающая «не начало» на всё, получает высокую оценку при
+        # нулевом Recall. Поэтому выводим precision/recall/F1 по положительному
+        # классу и долю начал в разметке.
+        if start_true:
+            start_p, start_r, start_f1, _ = precision_recall_fscore_support(
+                start_true, start_pred, average="binary", zero_division=0)
+            start_acc = accuracy_score(start_true, start_pred)
+            start_share = sum(start_true) / len(start_true)
+        else:
+            start_p = start_r = start_f1 = start_acc = 0.0
+            start_share = 0.0
+
         print(f"\n{'=' * 40}")
         print(f"Документов: {len(docs)} | Блоков: {len(all_true)}")
         print(f"Accuracy: {acc:.2%} | Время: {time.time() - start_time:.2f} с")
+        print(f"Флаг «начало блока»: доля начал {start_share:.1%}")
+        print(f"  accuracy {start_acc:.2%} | precision {start_p:.2%} | "
+              f"recall {start_r:.2%} | F1 {start_f1:.2%}")
         print(f"{'=' * 40}")
         print(classification_report(
             all_true, all_pred,
@@ -200,10 +274,14 @@ class MlClassifier():
         texts = [self._extracted_block_text(b) for b in blocks]
         char_ids, char_mask = self.encoder.encode_batch(texts, device=self.device)
         
-        # 2. Скаляры -> нормировка
+        # 2. Скаляры -> нормировка (той же статистикой, что и на обучении)
         scalars = np.array([b.normalized_data.to_vector() for b in blocks], dtype=np.float32)
-        mean = scalars.mean(axis=0, keepdims=True)
-        std = scalars.std(axis=0, keepdims=True) + 1e-8
+        if self.scalars_mean is not None and self.scalars_std is not None:
+            mean, std = self.scalars_mean, self.scalars_std
+        else:
+            # Совместимость со старыми моделями, для которых статистика не сохранялась
+            mean = scalars.mean(axis=0, keepdims=True)
+            std = scalars.std(axis=0, keepdims=True) + 1e-8
         scalars_tensor = torch.tensor((scalars - mean) / std, dtype=torch.float32, device=self.device)
         
         # 3. Добавляем batch-измерение (unsqueeze)
@@ -213,15 +291,57 @@ class MlClassifier():
             scalars_tensor.unsqueeze(0)
         )
 
+    @staticmethod
+    def _is_labeled_text(block: DocumentBlock) -> bool:
+        """Текстовый блок с известной разметкой — годится для обучения/теста."""
+        result = block.classification_result
+        return bool(
+            result is not None
+            and result.type is not None
+            and block.parsed_type == BlockParsedType.TEXT
+            and block.normalized_data is not None
+        )
+
+    def _fit_scalers(self, blocks: List[DocumentBlock]) -> None:
+        """Среднее и дисперсия скалярных признаков по всему обучающему корпусу."""
+        if not blocks:
+            return
+        scalars = np.array([b.normalized_data.to_vector() for b in blocks], dtype=np.float32)
+        self.scalars_mean = scalars.mean(axis=0, keepdims=True)
+        self.scalars_std = scalars.std(axis=0, keepdims=True) + 1e-8
+
     def _save_model(self):
         self.model.save(self.path_classifer)
+        self._save_scalers()
+
+    def _save_scalers(self) -> None:
+        if self.scalars_mean is None:
+            return
+        os.makedirs(os.path.dirname(self.path_scalers), exist_ok=True)
+        with open(self.path_scalers, 'w', encoding='utf-8') as f:
+            json.dump(
+                {
+                    "mean": np.asarray(self.scalars_mean).tolist(),
+                    "std": np.asarray(self.scalars_std).tolist(),
+                },
+                f,
+            )
+
+    def _load_scalers(self) -> None:
+        if not os.path.exists(self.path_scalers):
+            return
+        with open(self.path_scalers, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        self.scalars_mean = np.array(data["mean"], dtype=np.float32)
+        self.scalars_std = np.array(data["std"], dtype=np.float32)
 
     def _load_model(self):
-            self.model = BiLSTM.load(path=self.path_classifer, device=self.device)
-            self.encoder = self.model.char_encoder
+        self.model = BiLSTM.load(path=self.path_classifer, device=self.device)
+        self.encoder = self.model.char_encoder
+        self._load_scalers()
 
     def _extracted_block_text(self, block: DocumentBlock) -> str:
-        return block.parsed_data.data.text or ""
+        return getattr(block.parsed_data.data, "text", "") or ""
 # ============================================================
 # region BiLSTM
 # ============================================================
@@ -247,6 +367,8 @@ class BiLSTM(nn.Module):
         self.proj = nn.Linear(input_dim, hidden_dim)
         self.lstm = nn.LSTM(hidden_dim, hidden_dim, batch_first=True, bidirectional=True)
         self.fc = nn.Linear(hidden_dim * 2, num_classes)
+        # второй выход: флаг «начало блока»; обучается совместно с классом
+        self.fc_start = nn.Linear(hidden_dim * 2, 1)
         self.dropout = nn.Dropout(dropout)
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -278,12 +400,13 @@ class BiLSTM(nn.Module):
         x = self.dropout(x)
         out, _ = self.lstm(x)              # [B, S, hidden_dim*2]
         out = self.dropout(out)
-        return self.fc(out)                # [B, S, num_classes]
+        return self.fc(out), self.fc_start(out)   # [B, S, C], [B, S, 1]
 
     def fit(
         self,
         documents: list,          # List[(char_ids, char_mask, scalars)] — по тензору-кортежу на документ
         labels: list,             # List[torch.Tensor] — по [S] на документ
+        start_labels: list = None,  # List[torch.Tensor] — флаг «начало» по [S]
         epochs: int = 30,
         lr: float = 1e-3,
         log_every: int = 5,
@@ -292,27 +415,35 @@ class BiLSTM(nn.Module):
         self.train()                                  # включает dropout
         optimizer = torch.optim.AdamW(self.parameters(), lr=lr)
         criterion = nn.CrossEntropyLoss(weight=class_weights)
-        
+        start_criterion = nn.BCEWithLogitsLoss()
+
         history = []
 
         for epoch in range(1, epochs + 1):
             epoch_loss = 0.0
             n_docs = 0
 
-            for (char_ids, char_mask, scalars), y in zip(documents, labels):
+            start_iter = (zip(documents, labels, start_labels)
+                          if start_labels is not None
+                          else zip(documents, labels, itertools.repeat(None)))
+            for (char_ids, char_mask, scalars), y, start_y in start_iter:
                 # переносим на устройство
                 char_ids = char_ids.to(self.device)
                 char_mask = char_mask.to(self.device)
                 scalars  = scalars.to(self.device)
                 y        = y.to(self.device)
+                start_y  = None if start_y is None else start_y.to(self.device)
 
                 # прямой проход
                 optimizer.zero_grad()
-                logits = self(char_ids, char_mask, scalars)         # [1, S, C]
+                logits, start_logits = self(char_ids, char_mask, scalars)
                 loss = criterion(
                     logits.view(-1, self.num_classes),              # [S, C]
                     y.view(-1),                                     # [S]
                 )
+                if start_y is not None:
+                    loss = loss + START_WEIGHT * start_criterion(
+                        start_logits.view(-1), start_y.view(-1))
 
                 # обратный проход
                 loss.backward()
@@ -338,18 +469,20 @@ class BiLSTM(nn.Module):
         char_mask = char_mask.to(self.device)
         scalars = scalars.to(self.device)
 
-        # Прямой проход
-        logits = self(char_ids, char_mask, scalars)  # [1, S, num_classes]
-        
+        # Прямой проход: логиты класса и логиты флага «начало блока»
+        logits, start_logits = self(char_ids, char_mask, scalars)
+
         # Убираем batch-измерение (оно равно 1)
-        logits = logits.squeeze(0)  # [S, num_classes]
+        logits = logits.squeeze(0)              # [S, num_classes]
+        start_logits = start_logits.squeeze(0)  # [S, 1]
 
         if return_proba:
-            # Возвращаем вероятности (сумма по классам = 1.0)
-            return torch.softmax(logits, dim=1).cpu().numpy()
-        
-        # Возвращаем индексы классов с максимальной вероятностью
-        return torch.argmax(logits, dim=1).cpu().numpy()
+            probabilities = torch.softmax(logits, dim=1).cpu().numpy()
+            start_probabilities = torch.sigmoid(start_logits).cpu().numpy().ravel()
+            return probabilities, start_probabilities
+
+        return (torch.argmax(logits, dim=1).cpu().numpy(),
+                (start_logits > 0).cpu().numpy().astype(int).ravel())
 
     def save(self, path: str):
         """Сохраняет веса модели и конфигурацию в один файл."""
@@ -417,7 +550,8 @@ class CharCNNEncoder(nn.Module):
 
     def __init__(
         self,
-        max_chars: int = 80,
+        # 160 байт UTF-8 ~= 80 кириллическим символам (вход кодируется побайтово)
+        max_chars: int = 160,
         char_emb_dim: int = 32,
         out_dim: int = 128,
         kernel_sizes: tuple = (3, 5, 7),
@@ -444,10 +578,16 @@ class CharCNNEncoder(nn.Module):
 
     # ---------- кодирование текста в id ----------
     @staticmethod
-    def encode_text(text: str, max_chars: int = 80):
-        """Возвращает (ids, mask) длиной max_chars."""
+    def encode_text(text: str, max_chars: int = 160):
+        """Возвращает (ids, mask) длиной max_chars.
+
+        Текст кодируется побайтово в UTF-8: id 0 зарезервирован под PAD,
+        байты текста дают id 1..255. Прежний вариант min(ord(c), 255)
+        схлопывал все кириллические символы (U+0400..U+04FF) в один id 255,
+        из-за чего текстовая ветка не различала русские слова.
+        """
         text = str(text) if text else ""
-        raw = [min(ord(c), 255) for c in text[:max_chars]]
+        raw = [b for b in text.encode("utf-8", errors="ignore") if b != 0][:max_chars]
         ids = raw + [0] * (max_chars - len(raw))
         mask = [1] * len(raw) + [0] * (max_chars - len(raw))
         return ids, mask

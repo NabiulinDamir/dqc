@@ -23,8 +23,6 @@ from modules.classification.pipeline import get_classifier
 from modules.markup.pipeline import get_marker
 
 
-
-    
 def main():
     parser = argparse.ArgumentParser(description="Главный запускной файл системы")
     parser.add_argument(
@@ -63,6 +61,11 @@ def main():
         action='store_true',
         help='Маркирует документы data/input из classify_result.json'
     )
+    parser.add_argument(
+        '--blocks',
+        action='store_true',
+        help='Склеивает span-ы в структурные блоки и сохраняет blocks_result.json'
+    )
 
     set_seed(42)
     args = parser.parse_args()
@@ -87,13 +90,62 @@ def main():
     if args.mark:
         file_path = args.output_dir
         mark_all_documents(all_documents, file_path, open_after=True)
-        
+
+    if args.blocks:
+        file_path = args.output_dir + "/blocks_result.json"
+        build_structural_blocks(all_documents, file_path)
 
     print(f"[TIMING] Общее время выполнения: {time.time() - start_time:.2f} с")
 
 
+def build_structural_blocks(all_documents: List[Document], save_path: str):
+    """Разбор, классификация и склейка span-ов в структурные блоки."""
+    from modules.blocks.merge import (
+        build_profiles, load_profiles, merge_spans, save_profiles,
+    )
 
-def parse_all_documents(all_documents: List[DocumentBlock], save_path: str):
+    profiles = load_profiles()
+    if profiles is None:
+        print("[INFO] Профили классов не найдены — строю по размеченному корпусу")
+        marked = get_docs_from_folder("data/train/marked")
+        marker_classifer = get_classifier("marker")
+        for document in marked:
+            document.parse(get_parser(document.path))
+            document.classify(marker_classifer)
+        profiles = build_profiles(marked)
+        save_profiles(profiles)
+
+    start_time = time.time()
+    print("[INFO] Склейка span-ов в структурные блоки")
+    classifier = get_classifier("ml")
+    marker = get_marker()
+    output_dir = Path(save_path).parent
+    results = []
+    for document in all_documents:
+        document.parse(get_parser(document.path))
+        document.classify(classifier)
+        blocks = merge_spans(document, profiles)
+
+        blocks_path = output_dir / f"{document.name}_blocks.pdf"
+        marker.markup_blocks(document, blocks, document.path, str(blocks_path))
+        print(f"  маркировка блоков: {blocks_path.name}")
+
+        text_spans = sum(1 for block in document.blocks
+                         if block.parsed_type.name == 'TEXT')
+        corrections = sum(block.corrections for block in blocks)
+        multi = sum(1 for block in blocks if block.span_count > 1)
+        print(f"  {document.name}: span-ов {text_spans}, блоков {len(blocks)} "
+              f"(многоспаных {multi}, отброшено смен класса {corrections})")
+        for block in blocks[:10]:
+            print(f"     {block.type:20} id {block.start_id:>5}-{block.end_id:>5} "
+                  f"span-ов {block.span_count:>3}  отброшено {block.corrections}")
+        results.append({'name': document.name, 'blocks': blocks})
+
+    save_json(Path(save_path), results)
+    print(f"[TIMING] Склейка завершена за {time.time() - start_time:.2f} с")
+
+
+def parse_all_documents(all_documents: List[Document], save_path: str):
     start_time = time.time()
     print("[INFO] Начало парсинга")
     for document in all_documents:
@@ -102,24 +154,23 @@ def parse_all_documents(all_documents: List[DocumentBlock], save_path: str):
     print(f"[TIMING] Парсинг завершен за {time.time() - start_time:.2f} с")
 
 
-def classify_all_documents(all_documents: List[DocumentBlock], save_path: str):
+def classify_all_documents(all_documents: List[Document], save_path: str):
     start_time = time.time()
     print("[INFO] Начало классификации")
     for document in all_documents:
-        document.classify(get_classifier("marker"))
+        document.classify(get_classifier("ml"))
     save_json(Path(save_path), all_documents)
     print(f"[TIMING] Классификация завершена за {time.time() - start_time:.2f} с")
 
 
-def mark_all_documents(all_documents: List[DocumentBlock], save_path: str, open_after: bool = False):
+def mark_all_documents(all_documents: List[Document], save_path: str, open_after: bool = False):
     start_time = time.time()
     print("[INFO] Начало маркировки")
     for index, document in enumerate(all_documents):
-        file_path = save_path + f"/marked_result_{index}.pdf"
+        file_path = save_path + f"/{document.name}_classify.pdf"
         document.markup(marker= get_marker(), output_path= file_path)
-        if open_after: webbrowser.open(f"file:///{os.path.abspath(file_path)}")
+        # if open_after: webbrowser.open(f"file:///{os.path.abspath(file_path)}")
     print(f"[TIMING] Маркировка завершена за {time.time() - start_time:.2f} с")
-
 
 
 def train_ml_classifer(folder: str):
@@ -152,7 +203,7 @@ def test_ml_classifer(folder: str):
     ml_classifer.test(all_documents)
 
     print(f"[TIMING] Тестирование завершено за {time.time() - start_time:.2f} с")
-    
+
 
 def get_docs_from_folder(path: str) -> List[Document]:
     result: List[Document] = []

@@ -36,10 +36,15 @@ class BlockClassifiedType(Enum):
 
     @classmethod
     def from_index(cls, idx: int) -> "BlockClassifiedType":
-        """Возвращает класс по его индексу (0-based)"""
+        """Возвращает класс по его индексу (0-based).
+
+        UNKNOWN в списке классов нет (его удаление зафиксировало размерность
+        выхода у уже обученных моделей), поэтому вне диапазона отдаём базовый
+        TEXT — симметрично index(), который на ошибку возвращает 0.
+        """
         if 0 <= idx < len(_CACHED_MEMBERS):
             return _CACHED_MEMBERS[idx]
-        return cls.UNKNOWN
+        return _CACHED_MEMBERS[0]
 
     @classmethod
     def get_by_color(cls, color: str) -> Optional["BlockClassifiedType"]:

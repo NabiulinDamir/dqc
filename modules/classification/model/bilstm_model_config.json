@@ -1,6 +1,6 @@
 {
     "num_classes": 12,
-    "scalars_dim": 10,
+    "scalars_dim": 16,
     "hidden_dim": 64,
     "dropout_p": 0.3
 }

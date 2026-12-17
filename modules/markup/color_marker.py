@@ -53,6 +53,49 @@ class ColorMarker:
 
         return doc
 
+    def markup_blocks(self, document: Document, blocks, file_path: str,
+                      output_path: str):
+        """Рисует один прямоугольник на структурный блок, а не на span-ы.
+
+        Блок может переходить через границу страницы, поэтому его span-ы
+        группируются по страницам и для каждой группы рисуется свой
+        прямоугольник.
+        """
+        doc = pymupdf.open(file_path)
+        by_id = {block.id: block for block in document.blocks}
+
+        for block in blocks:
+            spans = [by_id[index]
+                     for index in range(block.start_id, block.end_id + 1)
+                     if index in by_id]
+            if not spans:
+                continue
+
+            color = get_color_by_label(block.type)
+            by_page: Dict[int, List] = {}
+            for span in spans:
+                page_number = span.parsed_data.page_parameters.number
+                by_page.setdefault(page_number, []).append(span)
+
+            for page_number, page_spans in by_page.items():
+                page = doc[page_number - 1]
+                left = min(s.parsed_data.geometry.left for s in page_spans)
+                top = min(s.parsed_data.geometry.top for s in page_spans)
+                right = max(s.parsed_data.geometry.right for s in page_spans)
+                bottom = max(s.parsed_data.geometry.bottom for s in page_spans)
+
+                page.draw_rect(pymupdf.Rect(left, top, right, bottom),
+                               color=color, width=1.2)
+                page.insert_text(
+                    point=(right - 60, top - 2),
+                    text=f"{block.type} [{block.span_count}]",
+                    fontsize=8, color=(1, 0, 0), fontname="helv",
+                )
+
+        doc.save(output_path)
+        doc.close()
+        return doc
+
 
 def get_color_by_label(label: str) -> tuple[float, float, float]:
     hex_color = BlockClassifiedType.get_color(label)
